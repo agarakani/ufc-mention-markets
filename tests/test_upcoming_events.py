@@ -1,7 +1,11 @@
 import json
 from datetime import date
+from types import SimpleNamespace
+
+import pytest
 
 from scripts.data.fetch_upcoming_events import (
+    default_fetch_html,
     fetch_schedule,
     future_only,
     parse_event_page,
@@ -282,3 +286,44 @@ def test_detail_failure_keeps_known_event_visible_without_a_deadline(tmp_path):
     assert event["source_url"] == EVENT_URL
     assert event["entry_deadline"] is None
     assert payload["warnings"]
+
+
+def test_final_upcoming_page_does_not_follow_past_results_pagination():
+    # UFC serves two independent pagers at /events. The Past tab can still
+    # have rel=next when the Upcoming tab has already run out of cards.
+    html = f"""
+        <details id="events-list-upcoming"><div class="view view-display-id-upcoming">
+        {SCHEDULE}</div></details>
+        <details id="events-list-past">{SCHEDULE.replace("ufc-331", "another")}
+        <a href="?page=2" rel="next">Load more</a></details>
+    """
+    pages = {SOURCE: html, EVENT_URL: DETAIL, UPDATE_URL: UPDATE}
+    event, = fetch_schedule(fetch_html=pages.__getitem__, today=date(2026, 9, 15))["events"]
+    assert event["source_url"] == EVENT_URL
+
+
+def test_empty_next_page_preserves_complete_cache(tmp_path):
+    pages = {SOURCE: SCHEDULE + '<a href="?page=1" rel="next">Load more</a>',
+             SOURCE + "?page=1": "<html>Service unavailable</html>"}
+    out = tmp_path / "upcoming_events.json"
+    out.write_text('{"fetched_at":"old"}')
+    note = refresh(out, fetch_html=pages.__getitem__, today=date(2026, 9, 15))
+    assert "kept previous" in note
+    assert json.loads(out.read_text())["fetched_at"] == "old"
+
+
+def test_unrecognized_detail_page_cannot_verify_a_deadline_or_rename_the_card():
+    pages = {SOURCE: SCHEDULE, EVENT_URL: "<h1>Temporarily unavailable</h1>"}
+    payload = fetch_schedule(fetch_html=pages.__getitem__, today=date(2026, 9, 15))
+    event, = payload["events"]
+    assert event["name"] == "Van vs Pantoja 2"
+    assert event["entry_deadline"] is None
+    assert payload["warnings"]
+
+
+@pytest.mark.parametrize("url", ["https://www.ufc.com/event/other", "https://example.com/event/cryptocom-ufc-331"])
+def test_redirected_detail_page_cannot_supply_an_unrelated_card(url):
+    response = SimpleNamespace(raise_for_status=lambda: None, url=url, text=DETAIL)
+    session = SimpleNamespace(get=lambda *args, **kwargs: response)
+    with pytest.raises(ValueError, match="redirected"):
+        default_fetch_html(EVENT_URL, session=session)

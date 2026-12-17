@@ -62,3 +62,14 @@ def test_merge_keeps_seed_first_and_dedups():
     assert out[0] == SEED_SERIES[0]
     assert out.count("KXNEW") == 1
     assert "KXNEWER" in out
+
+
+def test_shared_fight_series_rejects_non_ufc_promotions():
+    base = {"series_ticker": "KXFIGHTMENTION", "title": "What will the announcers say during One vs Two?"}
+    for competition in ["MVP", "Boxing", "WBC", "PFL"]:
+        assert not is_fight_mention_event({**base, "product_metadata": {"competition": competition}})
+    assert not is_fight_mention_event({**base, "title": "Announcers at a boxing match"})
+    for host in ["www.netflix.com", "ufc.com.example.net"]:
+        assert not is_fight_mention_event({**base, "settlement_sources": [{"url": "https://" + host}]})
+    assert is_fight_mention_event({**base, "settlement_sources": [
+        {"name": "the governing league", "url": "https://ufc.com/"}]})

@@ -105,3 +105,36 @@ def test_single_card_build_returns_the_most_recent(tmp_path):
 def test_missing_history_is_soft(tmp_path):
     assert br.build_all(history_path=tmp_path / "nope.csv") == {"cards": []}
     assert br.build(history_path=tmp_path / "nope.csv") == {}
+
+
+def test_replay_records_earliest_verified_start_even_if_frame_not_sampled(tmp_path):
+    path = _history(tmp_path)
+    with path.open(newline="", encoding="utf-8") as inp:
+        rows = list(csv.DictReader(inp))
+    for row in rows:
+        row.update(entry_deadline="2026-07-11T03:00:00Z", entry_deadline_source="")
+    source = "https://www.ufc.com/events"
+    rows[0].update(entry_deadline="2026-07-11T18:00:00Z", entry_deadline_source=source)
+    rows[4].update(entry_deadline="2026-07-11T13:00:00-04:00", entry_deadline_source=source)
+    rows[8].update(entry_deadline_source="https://www.ufc.com.example.org/")
+    _write_csv(path, rows)
+    first, second = br.build_all(frames=2, history_path=path)["cards"]
+    assert first["entry_deadline"] == "2026-07-11T17:00:00+00:00"
+    assert first["entry_deadline_source"] == source
+    assert second["entry_deadline"] is second["entry_deadline_source"] is None
+
+
+def test_collector_keeps_existing_fields_and_writes_future_starts(tmp_path):
+    from scripts.live.refresh_dashboard import HISTORY_FIELDS, append_csv
+
+    path = tmp_path / "history.csv"
+    _write_csv(path, [{"ticker": "OLD", "custom_field": "keep me"}])
+    new = {"ticker": "NEW", "entry_deadline": "2026-07-25T17:00:00Z",
+           "entry_deadline_source": "https://www.ufc.com/events"}
+    append_csv(path, [new], HISTORY_FIELDS)
+    append_csv(path, [new], HISTORY_FIELDS)
+    with path.open(newline="", encoding="utf-8") as inp:
+        old, one, two = list(csv.DictReader(inp))
+    assert old["custom_field"] == "keep me" and old["entry_deadline"] == ""
+    assert one == two
+    assert all(one[k] == v for k, v in new.items())

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from scripts.live.publish_site import (
     DASHBOARD,
     LOADER_LINE,
@@ -161,3 +163,59 @@ def test_every_stylesheet_the_page_imports_is_published():
             imported.add(match.group(1).strip())
     missing = sorted(imported - set(SITE_FILES))
     assert not missing, f"imported but never published: {missing}"
+
+
+def _snapshot(stamp: str) -> bytes:
+    obj = {"generated_at": stamp, "tapes": [], "trades": [], "fighters": {},
+           "kalshi_audit_summary": {"data_dir": "/Users/private/raw", "groups": 13},
+           "performance": {"equity": [], "official_trades": 0}}
+    return ("window.UFC_MENTION_DASHBOARD_DATA = " + json.dumps(obj) + ";").encode()
+
+
+def test_stage_from_main_is_idempotent_and_preserves_published_ledger(tmp_path):
+    from ufc_mentions.payload_validation import load_payload
+
+    target = tmp_path / "data.js"
+    target.write_bytes(_snapshot("2026-12-16T03:00:00Z"))
+    stage_site(tmp_path, keep_data=True)
+    payload = load_payload(target)
+    assert payload["generated_at"] == "2026-12-16T03:00:00Z"
+    assert payload["kalshi_audit_summary"] == {"groups": 13}
+    index = tmp_path / "index.html"
+    rendered = index.read_bytes()
+    assert b"window.STATIC_SITE = true;" in rendered
+    stage_site(tmp_path, keep_data=True)
+    assert index.read_bytes() == rendered
+
+
+def test_local_collector_only_advances_data_and_cannot_overwrite_newer_ui(tmp_path):
+    from scripts.live.publish_site import stage_collector_data
+    from ufc_mentions.payload_validation import load_payload
+
+    target = tmp_path / "data.js"
+    target.write_bytes(_snapshot("2026-12-16T03:00:00Z"))
+    index = tmp_path / "index.html"
+    index.write_text("new UI")
+    assert stage_collector_data(tmp_path, _snapshot("2026-12-16T03:00:00+00:00")) is False
+    assert stage_collector_data(tmp_path, _snapshot("2026-12-15T19:30:00-08:00"))
+    assert stage_collector_data(tmp_path, _snapshot("2026-12-16T03:28:00Z")) is False
+    assert load_payload(target)["generated_at"] == "2026-12-15T19:30:00-08:00"
+    assert b"/Users/" not in target.read_bytes()
+    assert index.read_text() == "new UI"
+
+
+def test_collector_carries_cloud_history_and_rejects_empty_ledger(tmp_path):
+    from scripts.live.publish_site import stage_collector_data
+    from ufc_mentions.payload_validation import DATA_PREFIX, load_payload, parse_payload
+
+    target = tmp_path / "data.js"
+    current = parse_payload(_snapshot("2026-12-16T03:00:00Z").decode())
+    history = {"cards": {"2026-07-01": {"available_at": "2026-07-03T00:00:00Z",
+                                        "counts": {"Choke": [2, 8]}}}, "excluded_events": []}
+    target.write_text(DATA_PREFIX + json.dumps(dict(current, settlement_history=history)) + ";")
+    assert stage_collector_data(tmp_path, _snapshot("2026-12-16T04:00:00Z"))
+    assert load_payload(target)["settlement_history"] == history
+    target.write_text(DATA_PREFIX + json.dumps(dict(current, tapes=[{"card": "26JUL01", "markets": []}])) + ";")
+    with pytest.raises(ValueError, match="missing tapes"):
+        stage_collector_data(tmp_path, _snapshot("2026-12-16T05:00:00Z"))
+    assert load_payload(target)["tapes"][0]["card"] == "26JUL01"

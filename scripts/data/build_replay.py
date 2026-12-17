@@ -23,6 +23,7 @@ import csv
 import json
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -129,6 +130,7 @@ def build_all(frames: int = DEFAULT_FRAMES, history_path: Path | None = None,
     # Pass one: which snapshots exist per card. The history is tens of
     # megabytes, so we never hold every row at once.
     stamps_by_card: dict[str, set] = defaultdict(set)
+    starts: dict[str, tuple[datetime, str]] = {}
     with history_path.open(newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
             ticker = str(row.get("ticker", "")).strip()
@@ -136,6 +138,16 @@ def build_all(frames: int = DEFAULT_FRAMES, history_path: Path | None = None,
             card = card_of(ticker)
             if ticker and stamp and card:
                 stamps_by_card[card].add(stamp)
+                # Capture even a start published between sampled frames.
+                source = row.get("entry_deadline_source") or ""
+                if not source.startswith(("https://www.ufc.com/", "https://ufc.com/")):
+                    continue
+                try:
+                    start = datetime.fromisoformat(row.get("entry_deadline") or "")
+                except ValueError:
+                    continue
+                if start.tzinfo and (card not in starts or start < starts[card][0]):
+                    starts[card] = (start.astimezone(timezone.utc), source)
     if not stamps_by_card:
         return {"cards": []}
 
@@ -205,6 +217,8 @@ def build_all(frames: int = DEFAULT_FRAMES, history_path: Path | None = None,
         cards.append({
             "card": card,
             "event_date": date,
+            "entry_deadline": starts[card][0].isoformat() if card in starts else None,
+            "entry_deadline_source": starts[card][1] if card in starts else None,
             "frames": len(keep),
             "stamps": keep,
             "markets": usable,

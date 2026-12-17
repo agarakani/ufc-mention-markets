@@ -291,6 +291,14 @@ def logit(prob: ArrayLike) -> np.ndarray:
     return np.log(clipped / (1 - clipped)).reshape(-1, 1)
 
 
+def fit_platt(y_val: ArrayLike, val_prob: ArrayLike) -> LogisticRegression | None:
+    """The local model and its portable export share the same validation fit."""
+    if len(set(y_val)) < 2:
+        return None
+    calibrator = LogisticRegression(max_iter=1000, C=1_000_000.0, solver="lbfgs")
+    return calibrator.fit(logit(val_prob), y_val)
+
+
 def calibrate_from_validation(
     y_val: ArrayLike, val_prob: ArrayLike, test_prob: np.ndarray, temperature: float = 1.0,
 ) -> tuple[np.ndarray, bool]:
@@ -305,7 +313,8 @@ def calibrate_from_validation(
     applying the sigmoid.  A temperature < 1 sharpens the distribution
     (more confident); > 1 flattens it (more conservative).
     """
-    if len(set(y_val)) < 2:
+    calibrator = fit_platt(y_val, val_prob)
+    if calibrator is None:
         # Not enough validation extremes for Platt; apply temperature
         # scaling directly to the raw test probabilities.
         if temperature != 1.0 and len(test_prob) > 0:
@@ -313,8 +322,6 @@ def calibrate_from_validation(
             scaled = 1.0 / (1.0 + np.exp(-logit_vals / temperature))
             return scaled, False
         return test_prob, False
-    calibrator = LogisticRegression(max_iter=1000, C=1_000_000.0, solver="lbfgs")
-    calibrator.fit(logit(val_prob), y_val)
     calibrated = calibrator.predict_proba(logit(test_prob))[:, 1]
     # If the Platt slope is extreme, re-normalize toward the base rate
     # to avoid over-confidence after calibration.

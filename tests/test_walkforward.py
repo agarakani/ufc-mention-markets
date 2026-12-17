@@ -1,10 +1,14 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
+from scripts.model import walkforward_update as wf
 from scripts.model.walkforward_update import (
     calibrated_holdout_means,
     fit_platt,
@@ -30,6 +34,9 @@ class FormsFromPhraseTests(unittest.TestCase):
 
     def test_single_word_stays_whole(self):
         self.assertEqual(forms_from_phrase("Dana"), ("Dana",))
+
+    def test_alternate_separators_match_label_parser(self):
+        self.assertEqual(forms_from_phrase("Blood | Bloody"), ("Blood", "Bloody"))
 
 
 class PickBestWeightTests(unittest.TestCase):
@@ -147,6 +154,100 @@ class LabelRowTests(unittest.TestCase):
         rows = model._label_rows_for(("Dana",))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows.iloc[0][TARGET], False)
+
+
+def test_eligible_labels_skip_incomplete_rows_and_reject_conflicting_results():
+    row = dict(ticker="A", fighter_1="One", fighter_2="Two", phrase="Blood",
+               outcome=" Yes ", event_date="2026-07-11")
+    frame = pd.DataFrame([
+        row, row, {**row, "fighter_2": None}, {**row, "fighter_1": float("nan")},
+        {**row, "event_date": "2026-02-31"}, {**row, "event_date": "2026-7-4"},
+        {**row, "outcome": "pending"}, {**row, "phrase": " "},
+    ])
+    valid = wf.eligible_labels(frame)
+    assert valid.to_dict("records") == [{**row, "outcome": "yes"}]
+    with pytest.raises(ValueError, match="Conflicting"):
+        wf.eligible_labels(pd.DataFrame([row, {**row, "outcome": "no"}]))
+
+
+def test_walkforward_cuts_off_transcripts_matches_tickers_and_rechecks_results(tmp_path, monkeypatch):
+    from scripts.live import refresh_dashboard
+
+    data = tmp_path / "data" / "processed"
+    data.mkdir(parents=True)
+    reports = tmp_path / "model_outputs"
+    monkeypatch.setattr(refresh_dashboard, "ROOT", tmp_path)
+    monkeypatch.setattr(wf, "ROOT", tmp_path)
+    monkeypatch.setattr(wf, "HISTORY_DEFAULT", data / "joined_fights.csv")
+    monkeypatch.setattr(wf, "LABELS_DEFAULT", data / "kalshi_results_labels.csv")
+    monkeypatch.setattr(wf, "UPDATE_CONFIG_DEFAULT", data / "model_update_config.json")
+    monkeypatch.setattr(wf, "REPORT_PATH", reports / "walkforward_report.json")
+    monkeypatch.setattr(wf, "GATE_REPORT_PATH", reports / "v2_gate_report.json")
+    monkeypatch.setattr(wf, "UPCOMING_DEFAULT", data / "upcoming.csv")
+    monkeypatch.setattr(wf, "MASTER_DEFAULT", data / "master.csv")
+    monkeypatch.setattr(sys, "argv", ["walkforward_update.py"])
+    monkeypatch.setattr(wf.TranscriptCorpus, "load", lambda path: TranscriptCorpus([]))
+    pd.DataFrame({"event_date": [
+        "2026-05-30", "2026-07-11", "2026-07-18", "2026-08-01", None,
+    ]}).to_csv(wf.HISTORY_DEFAULT, index=False)
+    labels = pd.DataFrame([
+        dict(event_date=date, ticker=f"{date}-{phrase}", fighter_1="One",
+             fighter_2="Two", phrase=phrase, outcome="yes")
+        for date in ["2026-06-20", "2026-07-11", "2026-07-18"]
+        for phrase in ["A", "B", "C"]
+    ])
+    labels.to_csv(wf.LABELS_DEFAULT, index=False)
+    calls = []
+
+    class StubModel:
+        def __init__(self, history, corpus, *, labels, label_weight, feature_set, **kwargs):
+            self.history = history
+            self.labels = labels
+            self.weight = label_weight
+            self.feature_set = feature_set
+
+        def predict(self, forms, fighter_1, fighter_2, date):
+            calls.append(date)
+            assert self.label_cutoff_date == date
+            assert (self.labels.event_date < date).all()
+            prior = ["2026-05-30"] if date == "2026-07-11" else ["2026-05-30", "2026-07-11"]
+            assert self.history.event_date.tolist() == prior
+            # A and B are the benchmark. Weight 10 and v2 skip B but score C
+            # instead. They must not win on that easier sample of the same size.
+            probs = {
+                0.0: (0.6, 0.6, None),
+                3.0: (0.9, None, None),
+                5.0: (0.7, 0.7, 0.01),
+                10.0: (0.9, None, 0.9),
+            }[self.weight]
+            if self.feature_set == "v2":
+                probs = (0.99, None, 0.99)
+            return SimpleNamespace(status="ok", probability=probs["ABC".index(forms[0])])
+
+    monkeypatch.setattr(wf, "KalshiFightContextModel", StubModel)
+    wf.main()
+    report = json.loads(wf.REPORT_PATH.read_text())
+    gate = json.loads(wf.GATE_REPORT_PATH.read_text())
+    assert report["chosen_weight"] == 5.0
+    assert report["chosen_log_loss"] == pytest.approx(loss_from_pairs([(0.7, 1)]))
+    assert report["per_weight"]["3.0"]["mean_log_loss"] is None
+    assert report["per_weight"]["10.0"]["mean_log_loss"] is None
+    assert gate["chosen_variant"] == "v1"
+    assert all(score is None for key, score in gate["variant_means"].items() if key.startswith("v2"))
+
+    calls.clear()
+    labels.iloc[::-1].to_csv(wf.LABELS_DEFAULT, index=False)
+    wf.main()
+    assert not calls  # an unchanged report avoids an expensive second training run
+    assert refresh_dashboard.cards_missing_from_walkforward() == []
+    labels.loc[0, "outcome"] = "no"
+    labels.to_csv(wf.LABELS_DEFAULT, index=False)
+    assert refresh_dashboard.cards_missing_from_walkforward()
+    assert not wf.up_to_date(wf.eligible_labels(labels))
+    wf.main()
+    assert calls
+    wf.UPDATE_CONFIG_DEFAULT.unlink()
+    assert refresh_dashboard.cards_missing_from_walkforward()
 
 
 if __name__ == "__main__":

@@ -16,8 +16,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 try:
+    from .forecast import enrich_forecasts
     from .kalshi_mentions import event_date_from_ticker, fighters_from_market_title
 except ImportError:  # pragma: no cover - direct script execution
+    from ufc_mentions.forecast import enrich_forecasts
     from ufc_mentions.kalshi_mentions import event_date_from_ticker, fighters_from_market_title
 
 OUT_DEFAULT = ROOT / "dashboard" / "data.js"
@@ -1158,7 +1160,7 @@ def build_payload() -> dict:
     tapes = (read_json(TAPES_JSON) or {}).get("cards", [])
     trades = build_trades(read_csv(PL_BACKTEST_TRADES), read_csv(RESULTS_LABELS))
     fighters = complete_fighter_identities(fighters, tapes, trades, kalshi_rows)
-    return {
+    return enrich_forecasts({
         "build": build_stamp(),
         "live_status": {
             "state": "error" if kalshi_meta.get("errors") else "ready" if kalshi_meta.get("completed_at") else "unavailable",
@@ -1205,7 +1207,7 @@ def build_payload() -> dict:
         "model_health": model_health,
         "tracking_cards": tracking_cards,
         "tracking_positions": tracking_positions,
-    }
+    })
 
 
 def write_data(path: Path, payload: dict) -> None:

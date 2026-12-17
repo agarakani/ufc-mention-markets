@@ -59,18 +59,47 @@ def test_refresh_error_blocks_new_entries_but_still_settles(tmp_path, monkeypatc
     assert good["paper_block_reason"] == ("refresh_error" if failure == "quote" else "start_time_unverified")
 
 
-def test_failed_schedule_fetch_does_not_advance_retry_marker(tmp_path, monkeypatch):
+def test_failed_schedule_fetch_keeps_old_date_and_retries_after_five_minutes(tmp_path, monkeypatch):
     from scripts.data import fetch_upcoming_events
-    marker = tmp_path / "fetch-stamp"
-    monkeypatch.setattr(refresh, "UPCOMING_FETCH_MARKER", marker)
+    cache = tmp_path / "schedule.json"
+    original = '{"events":[{"date":"2099-09-19"}],"fetched_at":"2026-09-15T00:00:00Z"}'
+    cache.write_text(original)
+    monkeypatch.setattr(fetch_upcoming_events, "OUT_DEFAULT", cache)
+    attempts = []
 
-    def fail(path):
+    def fail(**kwargs):
+        attempts.append(1)
         raise OSError("official schedule unavailable")
 
-    monkeypatch.setattr(fetch_upcoming_events, "refresh", fail)
+    monkeypatch.setattr(fetch_upcoming_events, "fetch_schedule", fail)
     with pytest.raises(RuntimeError, match="official schedule unavailable"):
-        refresh.maybe_fetch_upcoming()
-    assert not marker.exists()
+        refresh.maybe_fetch_upcoming(now=datetime(2026, 9, 16, tzinfo=timezone.utc).timestamp())
+    assert cache.read_text() == original
+    failed_at = cache.with_suffix(".retry").stat().st_mtime
+    with pytest.raises(RuntimeError, match="retrying"):
+        refresh.maybe_fetch_upcoming(now=failed_at + 30)
+    assert len(attempts) == 1
+    success = {"events": [{"date": "2099-09-19"}],
+               "fetched_at": datetime.fromtimestamp(failed_at + 300, timezone.utc).isoformat()}
+    monkeypatch.setattr(fetch_upcoming_events, "fetch_schedule", lambda **kwargs: success)
+    assert "saved" in refresh.maybe_fetch_upcoming(now=failed_at + 300)
+    assert not cache.with_suffix(".retry").exists()
+    assert refresh.maybe_fetch_upcoming(now=failed_at + 301) == "waiting"
+    assert json.loads(cache.read_text()) == success
+
+
+def test_incomplete_schedule_refreshes_sooner_than_successful_one(tmp_path, monkeypatch):
+    from scripts.data import fetch_upcoming_events
+    cache = tmp_path / "schedule.json"
+    monkeypatch.setattr(fetch_upcoming_events, "OUT_DEFAULT", cache)
+    now = datetime(2026, 9, 15, tzinfo=timezone.utc)
+    fresh = {"events": [{"date": "2026-09-19"}], "fetched_at": now.isoformat()}
+    cache.write_text(json.dumps({**fresh, "warnings": ["Detail page unavailable"]}))
+    monkeypatch.setattr(fetch_upcoming_events, "fetch_schedule", lambda **kwargs: fresh)
+    assert refresh.maybe_fetch_upcoming(now=now.timestamp() + 30) == "waiting"
+    assert "saved" in refresh.maybe_fetch_upcoming(now=now.timestamp() + 300)
+    assert refresh.maybe_fetch_upcoming(now=now.timestamp() + 600) == "waiting"
+    assert "saved" in refresh.maybe_fetch_upcoming(now=now.timestamp() + 10800)
 
 
 def test_old_schedule_deadline_is_not_current():

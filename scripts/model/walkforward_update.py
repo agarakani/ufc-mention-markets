@@ -12,8 +12,8 @@ with the best average held-out log loss wins and is written to
 data/processed/model_update_config.json, which the live model reads. If
 plain transcripts win, the config says weight zero and nothing changes.
 
-The evaluation never lets a card see its own labels, so every score is a
-true front test. Runs on its own after each settle; safe to run by hand.
+Only strictly earlier transcript and label dates can enter a fold. These
+scores select a model. Its performance still needs testing on future cards.
 
 Usage:
   python3 scripts/model/walkforward_update.py
@@ -23,9 +23,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,7 +57,7 @@ MIN_CALIBRATION_PAIRS = 30
 
 
 def forms_from_phrase(phrase: str) -> tuple[str, ...]:
-    parts = [part.strip() for part in str(phrase).split("/") if part.strip()]
+    parts = [part.strip() for part in str(phrase).replace("|", "/").split("/") if part.strip()]
     return tuple(parts) if parts else (str(phrase).strip(),)
 
 
@@ -72,7 +74,13 @@ def collect_card_rows(
     model: KalshiFightContextModel, card_labels: pd.DataFrame
 ) -> list[tuple[float, int, str]]:
     """(probability, outcome, phrase group) for one held-out card."""
-    rows = []
+    return list(predictions_by_ticker(model, card_labels).values())
+
+
+def predictions_by_ticker(
+    model: KalshiFightContextModel, card_labels: pd.DataFrame
+) -> dict[str, tuple[float, int, str]]:
+    rows = {}
     for _, label in card_labels.iterrows():
         prediction = model.predict(
             forms_from_phrase(label["phrase"]),
@@ -80,10 +88,11 @@ def collect_card_rows(
             str(label["fighter_2"]),
             str(label["event_date"]),
         )
-        if prediction.status != "ok" or prediction.probability is None:
+        if (prediction.status != "ok" or prediction.probability is None
+                or not 0 <= prediction.probability <= 1):
             continue
         y = 1 if str(label["outcome"]).strip().lower() == "yes" else 0
-        rows.append((float(prediction.probability), y, group_bias_key(str(label["phrase"]))))
+        rows[label["ticker"]] = (float(prediction.probability), y, group_bias_key(str(label["phrase"])))
     return rows
 
 
@@ -112,7 +121,8 @@ def fit_platt(pairs: list[tuple[float, int]]) -> dict | None:
 
     z = np.array([[math.log(clipped(p) / (1 - clipped(p)))] for p, _ in pairs])
     y = np.array([y for _, y in pairs])
-    calibrator = LogisticRegression(max_iter=1000, C=1_000_000.0, solver="lbfgs")
+    # A small or separable card is a poor basis for near-certain forecasts.
+    calibrator = LogisticRegression(max_iter=1000, C=1.0, solver="lbfgs")
     calibrator.fit(z, y)
     return {"a": float(calibrator.coef_[0][0]), "b": float(calibrator.intercept_[0])}
 
@@ -226,18 +236,55 @@ def pick_best_weight(means: dict[float, float | None]) -> float:
     return min(candidates)
 
 
+LABEL_FIELDS = ["event_date", "ticker", "fighter_1", "fighter_2", "phrase", "outcome"]
+
+
+def eligible_labels(raw: pd.DataFrame) -> pd.DataFrame:
+    """Ensure missing fields cannot turn into the literal fighter or phrase 'nan'."""
+    labels = raw[LABEL_FIELDS].fillna("").astype(str).apply(lambda col: col.str.strip())
+    labels["outcome"] = labels["outcome"].str.lower()
+    dates = pd.to_datetime(labels["event_date"], format="%Y-%m-%d", errors="coerce")
+    labels = labels.loc[
+        labels.ne("").all(axis=1) & labels["outcome"].isin(["yes", "no"])
+        & dates.dt.strftime("%Y-%m-%d").eq(labels["event_date"])
+    ].drop_duplicates()
+    if labels["ticker"].duplicated().any():
+        raise ValueError("Conflicting settled rows for the same ticker")
+    return labels.sort_values(["event_date", "ticker"]).reset_index(drop=True)
+
+
+def labels_digest(labels: pd.DataFrame) -> str:
+    return hashlib.sha256(labels.to_csv(index=False, lineterminator="\n").encode()).hexdigest()
+
+
+def write_report(path: Path, data: dict) -> None:
+    """The live collector may read the model configuration while we retrain."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        pending.write_text(content, encoding="utf-8")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def up_to_date(labels: pd.DataFrame) -> bool:
-    if not REPORT_PATH.exists():
-        return False
     try:
         report = json.loads(REPORT_PATH.read_text())
-    except (ValueError, json.JSONDecodeError):
+        gate = json.loads(GATE_REPORT_PATH.read_text())
+        config = json.loads(UPDATE_CONFIG_DEFAULT.read_text())
+    except (ValueError, OSError):
+        return False
+    if not all(isinstance(item, dict) for item in (report, gate, config)):
         return False
     return (
-        int(report.get("labels_count", -1)) == len(labels)
-        and report.get("cards") == sorted(labels["event_date"].astype(str).unique().tolist())
-        # A new contender means the old verdict no longer covers the field.
+        report.get("labels_digest") == labels_digest(labels)
         and report.get("variants_tested") == VARIANT_ORDER
+        and report.get("weights_tested") == WEIGHTS
+        and report.get("generated_at") == gate.get("generated_at") == config.get("chosen_at")
+        and config.get("chosen_variant") == gate.get("chosen_variant")
     )
 
 
@@ -249,12 +296,7 @@ def main() -> None:
 
     if not LABELS_DEFAULT.exists():
         raise SystemExit("No settled labels yet; nothing to learn from.")
-    labels = pd.read_csv(LABELS_DEFAULT)
-    labels = labels.loc[
-        labels["outcome"].astype(str).str.lower().isin(["yes", "no"])
-        & labels["fighter_1"].astype(str).str.strip().ne("")
-        & labels["event_date"].astype(str).str.strip().ne("")
-    ]
+    labels = eligible_labels(pd.read_csv(LABELS_DEFAULT, dtype=str, keep_default_na=False))
     if labels.empty:
         raise SystemExit("No usable labels.")
     if not args.force and up_to_date(labels):
@@ -265,43 +307,54 @@ def main() -> None:
     print(f"{len(labels)} labels across {len(cards)} settled cards: {', '.join(cards)}")
     if len(cards) < 2:
         print("Need at least two settled cards to front-test; keeping weight 0.")
-        UPDATE_CONFIG_DEFAULT.parent.mkdir(parents=True, exist_ok=True)
-        UPDATE_CONFIG_DEFAULT.write_text(json.dumps({"label_weight": 0.0}) + "\n")
+        write_report(UPDATE_CONFIG_DEFAULT, {"label_weight": 0.0})
         return
 
     print("Loading transcript corpus and stat tables once...")
     corpus = TranscriptCorpus.load(args.data_dir)
     history = pd.read_csv(HISTORY_DEFAULT)
+    history_dates = pd.to_datetime(history["event_date"], errors="coerce", utc=True)
     upcoming = pd.read_csv(UPCOMING_DEFAULT) if UPCOMING_DEFAULT.exists() else pd.DataFrame()
     master = pd.read_csv(MASTER_DEFAULT) if MASTER_DEFAULT.exists() else pd.DataFrame()
 
     # Hold out each card that has at least one earlier card to learn from.
     holdouts = cards[1:]
+    baseline_tickers: dict[str, list[str]] = {}
 
     def holdout_pass(weight: float, feature_set: str) -> tuple[dict, dict[str, list]]:
         card_scores = {}
         pairs_by_card: dict[str, list] = {}
         for holdout in holdouts:
+            # The model's label cutoff alone does not exclude newer transcripts.
+            # Filter before fitting so no target, validation set or fighter
+            # history can include same-day, undated or later transcripts.
             model = KalshiFightContextModel(
-                history, corpus,
+                history.loc[history_dates < pd.Timestamp(holdout, tz="UTC")], corpus,
                 upcoming=upcoming, master=master,
-                labels=labels, label_weight=weight,
+                labels=labels.loc[labels["event_date"] < holdout], label_weight=weight,
                 feature_set=feature_set,
             )
             model.label_cutoff_date = holdout
-            card_labels = labels.loc[labels["event_date"].astype(str) == holdout]
-            rows = collect_card_rows(model, card_labels)
-            pairs = [(prob, y) for prob, y, _ in rows]
+            card_labels = labels.loc[labels["event_date"] == holdout]
+            predictions = predictions_by_ticker(model, card_labels)
+            # The baseline fixes the benchmark separately for each card. A
+            # candidate cannot improve its score by skipping difficult markets.
+            tickers = baseline_tickers.setdefault(holdout, list(predictions))
+            rows = [predictions[t] for t in tickers if t in predictions]
             pairs_by_card[holdout] = rows
-            loss = loss_from_pairs(pairs)
-            card_scores[holdout] = {"log_loss": loss, "scored": len(pairs)}
+            loss = loss_from_pairs(as_pairs(rows))
+            card_scores[holdout] = {
+                "log_loss": loss, "scored": len(rows), "benchmark": len(tickers),
+                "available": len(card_labels),
+            }
             print(f"  weight {weight:g} {feature_set} | holdout {holdout}: "
-                  f"log loss {loss:.4f} over {len(pairs)} markets" if loss is not None
+                  f"log loss {loss:.4f} over {len(rows)} markets" if loss is not None
                   else f"  weight {weight:g} {feature_set} | holdout {holdout}: no scorable predictions")
         losses = [entry["log_loss"] for entry in card_scores.values() if entry["log_loss"] is not None]
+        complete = all(entry["scored"] == entry["benchmark"] for entry in card_scores.values())
         summary = {
             "cards": card_scores,
-            "mean_log_loss": sum(losses) / len(losses) if losses else None,
+            "mean_log_loss": sum(losses) / len(losses) if losses and complete else None,
         }
         return summary, pairs_by_card
 
@@ -313,6 +366,8 @@ def main() -> None:
     means = {weight: per_weight[weight]["mean_log_loss"] for weight in WEIGHTS}
     chosen = pick_best_weight(means)
     baseline = means.get(0.0)
+    if baseline is None:
+        raise SystemExit("No baseline predictions to compare. Keeping the previous configuration.")
     chosen_mean = means.get(chosen)
 
     # Variant gate at the chosen weight: v2 features and settled-card
@@ -324,9 +379,9 @@ def main() -> None:
         "v1": chosen_mean,
         "v2": v2_summary["mean_log_loss"],
         "v1+calib": calibrated_holdout_means(pairs_v1, holdouts),
-        "v2+calib": calibrated_holdout_means(pairs_v2, holdouts),
+        "v2+calib": calibrated_holdout_means(pairs_v2, holdouts) if v2_summary["mean_log_loss"] is not None else None,
         "v1+group": group_holdout_mean(pairs_v1, holdouts),
-        "v2+group": group_holdout_mean(pairs_v2, holdouts),
+        "v2+group": group_holdout_mean(pairs_v2, holdouts) if v2_summary["mean_log_loss"] is not None else None,
     }
     best_variant = pick_best_variant(variant_means)
     chosen_feature_set = "v2" if best_variant.startswith("v2") else "v1"
@@ -354,6 +409,8 @@ def main() -> None:
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "labels_count": len(labels),
+        "labels_digest": labels_digest(labels),
+        "variants_tested": VARIANT_ORDER,
         "cards": cards,
         "holdout_cards": holdouts,
         "weights_tested": WEIGHTS,
@@ -367,14 +424,12 @@ def main() -> None:
             "better on the held-out cards."
         ),
     }
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.write_text(json.dumps(report, indent=2) + "\n")
-
     gate_report = {
         "generated_at": report["generated_at"],
         "label_weight": chosen,
         "holdout_cards": holdouts,
         "variant_means": variant_means,
+        "v2_coverage": v2_summary["cards"],
         "chosen_variant": best_variant,
         "variants_tested": VARIANT_ORDER,
         "chosen_feature_set": chosen_feature_set,
@@ -388,10 +443,9 @@ def main() -> None:
             "only when it beat plain v1 here."
         ),
     }
-    GATE_REPORT_PATH.write_text(json.dumps(gate_report, indent=2) + "\n")
+    write_report(GATE_REPORT_PATH, gate_report)
 
-    UPDATE_CONFIG_DEFAULT.parent.mkdir(parents=True, exist_ok=True)
-    UPDATE_CONFIG_DEFAULT.write_text(json.dumps({
+    write_report(UPDATE_CONFIG_DEFAULT, {
         "label_weight": chosen,
         "feature_set": chosen_feature_set,
         "calibration": final_calibration if best_variant.endswith("+calib") else None,
@@ -399,7 +453,9 @@ def main() -> None:
         "chosen_variant": best_variant,
         "chosen_at": report["generated_at"],
         "basis": f"walk-forward over {len(holdouts)} held-out cards",
-    }, indent=2) + "\n")
+    })
+    # This is the completion marker read by the automatic retraining check.
+    write_report(REPORT_PATH, report)
 
     print(f"\nBaseline (transcripts only): {baseline:.4f}" if baseline is not None else "\nBaseline: n/a")
     for weight in WEIGHTS[1:]:
