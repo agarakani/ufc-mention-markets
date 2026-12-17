@@ -10,6 +10,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,8 +55,8 @@ WALKFORWARD_MARKER = ROOT / "model_outputs" / ".walkforward_attempt"
 SERIES_SCAN_MARKER = ROOT / "model_outputs" / ".series_scan_attempt"
 SERIES_SCAN_INTERVAL_SECONDS = 30 * 60
 WALKFORWARD_MIN_INTERVAL_SECONDS = 3 * 60 * 60
-UPCOMING_FETCH_MARKER = ROOT / "model_outputs" / ".upcoming_fetch_stamp"
-UPCOMING_FETCH_INTERVAL_SECONDS = 24 * 60 * 60
+UPCOMING_FETCH_INTERVAL_SECONDS = 3 * 60 * 60
+UPCOMING_RETRY_SECONDS = 5 * 60
 
 
 def cards_needing_settle(
@@ -231,16 +232,22 @@ def maybe_check_coverage(*, now: float | None = None) -> str:
 
 
 def cards_missing_from_walkforward() -> list[str]:
-    """Settled cards the walk-forward report has not scored yet."""
+    """Detect new cards, revised settlements and interrupted training runs."""
+    import pandas as pd
+    from scripts.model.walkforward_update import LABEL_FIELDS, eligible_labels, up_to_date
+
     labels = ROOT / "data" / "processed" / "kalshi_results_labels.csv"
     if not labels.exists():
         return []
-    settled = {
-        str(row.get("event_date", "")).strip()
-        for row in read_csv(labels)
-        if str(row.get("event_date", "")).strip()
-    }
-    if not settled:
+    rows = read_csv(labels)
+    if not rows:
+        return []
+    # Older outcome-only files can be checked by date but have no fighter
+    # metadata for an exact comparison against the model's training labels.
+    usable = eligible_labels(pd.DataFrame(rows)) if set(LABEL_FIELDS) <= rows[0].keys() else None
+    settled = (set(usable["event_date"]) if usable is not None else
+               {row["event_date"].strip() for row in rows if row.get("event_date")})
+    if len(settled) < 2:
         return []
     report = ROOT / "model_outputs" / "walkforward_report.json"
     scored: set[str] = set()
@@ -249,7 +256,11 @@ def cards_missing_from_walkforward() -> list[str]:
             scored = set(json.loads(report.read_text(encoding="utf-8")).get("cards") or [])
         except Exception:
             scored = set()
-    return sorted(settled - scored)
+    if settled - scored:
+        return sorted(settled - scored)
+    if usable is not None and not up_to_date(usable):
+        return sorted(settled)
+    return []
 
 
 def maybe_retrain_walkforward(*, now: float | None = None) -> str:
@@ -259,7 +270,10 @@ def maybe_retrain_walkforward(*, now: float | None = None) -> str:
     minutes, so a sleep or a restart can kill it, and firing once on settle
     meant a card could sit unscored indefinitely."""
     now = time.time() if now is None else now
-    missing = cards_missing_from_walkforward()
+    try:
+        missing = cards_missing_from_walkforward()
+    except (OSError, ValueError, csv.Error) as exc:
+        return f"walk-forward label check failed: {exc}"
     if not missing:
         return "walk-forward up to date"
     if WALKFORWARD_MARKER.exists():
@@ -285,19 +299,33 @@ def maybe_retrain_walkforward(*, now: float | None = None) -> str:
 
 
 def maybe_fetch_upcoming(*, now: float | None = None) -> str:
+    from scripts.data.fetch_upcoming_events import OUT_DEFAULT as UPCOMING_OUT, refresh as refresh_upcoming
+
     now = time.time() if now is None else now
-    if UPCOMING_FETCH_MARKER.exists():
-        age = now - UPCOMING_FETCH_MARKER.stat().st_mtime
-        if age < UPCOMING_FETCH_INTERVAL_SECONDS:
-            return "waiting"
+    # The published snapshot may change every minute even if the schedule
+    # hasn't refreshed for weeks. Only a successful, dated cache counts.
     try:
-        from scripts.data.fetch_upcoming_events import OUT_DEFAULT as UPCOMING_OUT, refresh as refresh_upcoming
-        result = refresh_upcoming(UPCOMING_OUT)
-        UPCOMING_FETCH_MARKER.parent.mkdir(parents=True, exist_ok=True)
-        UPCOMING_FETCH_MARKER.touch()
-        return result
+        cached = json.loads(UPCOMING_OUT.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cached = {}
+    if isinstance(cached, dict) and cached.get("events"):
+        fetched = parse_timestamp(cached.get("fetched_at"))
+        interval = UPCOMING_RETRY_SECONDS if cached.get("warnings") else UPCOMING_FETCH_INTERVAL_SECONDS
+        if fetched and 0 <= now - fetched.timestamp() < interval:
+            return "waiting"
+    # Keep reporting the failure on each quote tick without hitting UFC
+    # every 30 seconds. A failed check must never renew the schedule.
+    retry = UPCOMING_OUT.with_suffix(".retry")
+    if retry.exists() and 0 <= now - retry.stat().st_mtime < UPCOMING_RETRY_SECONDS:
+        raise RuntimeError("Upcoming schedule unavailable, retrying within five minutes.")
+    try:
+        result = refresh_upcoming(UPCOMING_OUT, raise_on_error=True)
     except Exception as exc:
+        retry.parent.mkdir(parents=True, exist_ok=True)
+        retry.touch()
         raise RuntimeError(f"Upcoming schedule fetch failed: {exc}") from exc
+    retry.unlink(missing_ok=True)
+    return result
 
 
 def schedule_is_current(event: dict, now: datetime) -> bool:
@@ -333,6 +361,7 @@ HISTORY_FIELDS = [
     "yes_edge", "no_edge", "side", "side_price", "edge",
     "edge_cap", "gap_blocked", "trust_ok",
     "data_risk", "data_buffer", "hurdle", "watch",
+    "entry_deadline", "entry_deadline_source",
 ]
 
 
@@ -343,7 +372,7 @@ def read_csv(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
-def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
+def write_csv(path: Path, rows: Iterable[dict], fields: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", newline="", encoding="utf-8") as fh:
@@ -362,9 +391,12 @@ def append_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
     if exists:
         with path.open(newline="", encoding="utf-8-sig") as fh:
             existing_fields = next(csv.reader(fh), [])
+        # Keep extra columns in local recordings and stream large histories
+        # through the same atomic replacement used for the current board.
+        fields = [*fields, *(name for name in existing_fields if name not in fields)]
         if existing_fields != fields:
-            legacy_rows = read_csv(path)
-            write_csv(path, legacy_rows, fields)
+            with path.open(newline="", encoding="utf-8-sig") as old:
+                write_csv(path, csv.DictReader(old), fields)
     with path.open("a", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         if not exists:

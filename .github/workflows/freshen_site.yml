@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   freshen:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'page_build' || github.actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 9
     steps:
@@ -60,7 +60,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Refresh public dashboard and market snapshot"
           if ! git push origin HEAD:gh-pages; then
-            if [[ "$(git ls-remote origin refs/heads/gh-pages | cut -f1)" != "$(git rev-parse HEAD^)" ]]; then
+            tip=$(git ls-remote --exit-code origin refs/heads/gh-pages | cut -f1)
+            if [[ -n "$tip" && "$tip" != "$(git rev-parse HEAD^)" ]]; then
               echo "::warning::Pages advanced. Keeping the concurrent snapshot and retrying on the next run."
               exit 0
             fi

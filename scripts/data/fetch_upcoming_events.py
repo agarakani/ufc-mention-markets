@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -162,9 +163,21 @@ def _presentation(root: _Element, source_url: str, matchup: str) -> dict:
     return presentation
 
 
+def _upcoming_tab(html: str) -> _Element:
+    # UFC serves "Past" and "Upcoming" in one document. Both have rel=next
+    # links, even after the upcoming schedule has reached its final page.
+    root = _Page(html).root
+    return _first(root, cls="view-display-id-upcoming") or next(
+        (node for node in _nodes(root) if node.attrs.get("id") == "events-list-upcoming"), root
+    )
+
+
 def parse_schedule(html: str) -> list[dict]:
     """Extract dated schedule entries, retaining provenance and unknown starts."""
-    root = _Page(html).root
+    return _schedule_events(_upcoming_tab(html))
+
+
+def _schedule_events(root: _Element) -> list[dict]:
     events = []
     seen = set()
     for article in _nodes(root, tag="article", cls="c-card-event--result"):
@@ -198,6 +211,8 @@ def parse_event_page(html: str, source_url: str) -> dict:
     root = _Page(html).root
     title = _text(_first(root, tag="h1"))
     matchup = _text(_first(root, cls="c-hero__headline"))
+    if not matchup and not _first(root, cls="c-event-fight-card-broadcaster__time"):
+        raise ValueError("UFC event page did not contain a matchup or broadcast schedule")
     name = f"{title}: {matchup}" if title and matchup and matchup not in title else title or matchup
     deadlines = []
     for timing in _nodes(root, cls="c-event-fight-card-broadcaster__time"):
@@ -254,19 +269,30 @@ def future_only(events: list[dict], today: date) -> list[dict]:
                   key=lambda event: (event["date"], event.get("name", "")))
 
 
-def default_fetch_html(url: str) -> str:
-    response = requests.get(url, timeout=20, headers={"User-Agent": USER_AGENT})
+def default_fetch_html(url: str, *, session: requests.Session | None = None) -> str:
+    response = (session or requests).get(url, timeout=20, headers={"User-Agent": USER_AGENT})
     response.raise_for_status()
+    path = urlparse(url).path.rstrip("/")
+    if not _official_url(response.url, url, path) or urlparse(response.url).path.rstrip("/") != path:
+        raise ValueError("UFC redirected to a different page")
     return response.text
 
 
 def fetch_schedule(
     *,
-    fetch_html: Callable[[str], str] = default_fetch_html,
+    fetch_html: Callable[[str], str] | None = None,
     today: date | None = None,
 ) -> dict:
     """Fetch a sourced schedule without writing files or creating fight markets."""
     today = today or datetime.now(timezone.utc).date()
+    if fetch_html is not None:
+        return _fetch_schedule(fetch_html, today)
+    # Reuse one connection across all the details pages in a single check.
+    with requests.Session() as session:
+        return _fetch_schedule(partial(default_fetch_html, session=session), today)
+
+
+def _fetch_schedule(fetch_html: Callable[[str], str], today: date) -> dict:
     url = SCHEDULE_URL
     seen_pages = set()
     events = {}
@@ -274,14 +300,17 @@ def fetch_schedule(
         if url in seen_pages:
             raise ValueError("UFC schedule repeated a pagination link")
         seen_pages.add(url)
-        html = fetch_html(url)
-        page_events = future_only(parse_schedule(html), today)
+        root = _upcoming_tab(fetch_html(url))
+        page_events = future_only(_schedule_events(root), today)
+        if not page_events and events:
+            raise ValueError("UFC schedule pagination returned no upcoming events")
         for event in page_events:
             events[event["source_url"]] = event
-        root = _Page(html).root
         next_link = next((link for link in _nodes(root, tag="a")
                           if "next" in link.attrs.get("rel", "").split()), None)
         url = _official_url(next_link.attrs.get("href", ""), url, "/events") if next_link and page_events else ""
+        if next_link and page_events and not url:
+            raise ValueError("UFC schedule returned an invalid pagination link")
         if len(seen_pages) >= 20 and url:
             raise ValueError("UFC schedule pagination did not finish")
     if not events:
@@ -337,13 +366,16 @@ def fetch_schedule(
 def refresh(
     out_path: Path,
     *,
-    fetch_html: Callable[[str], str] = default_fetch_html,
+    fetch_html: Callable[[str], str] | None = None,
     today: date | None = None,
+    raise_on_error: bool = False,
 ) -> str:
     out_path = Path(out_path)
     try:
         payload = fetch_schedule(fetch_html=fetch_html, today=today)
     except Exception as exc:
+        if raise_on_error:
+            raise
         prefix = "kept previous upcoming events" if out_path.exists() else "no upcoming events available"
         return f"{prefix} ({exc})"
     out_path.parent.mkdir(parents=True, exist_ok=True)

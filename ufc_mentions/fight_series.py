@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SERIES_STORE = ROOT / "data" / "processed" / "fight_series.json"
@@ -24,13 +25,34 @@ _MENTION = re.compile(r"announcer|mention|\bsay\b|\bsaid\b", re.I)
 _UFC = re.compile(r"\bufc\b", re.I)
 
 
+def has_ufc_source(event: dict) -> bool:
+    """Older listings call the UFC 'the governing league' but still link to ufc.com."""
+    for source in event.get("settlement_sources") or []:
+        if not isinstance(source, dict):
+            continue
+        try:
+            host = urlsplit(str(source.get("url", ""))).hostname
+        except ValueError:
+            continue
+        if host in {"ufc.com", "www.ufc.com"}:
+            return True
+    return False
+
+
 def is_fight_mention_event(event: dict) -> bool:
     """Require mention wording plus the verified legacy series or explicit UFC label."""
     blob = " ".join(str(event.get(key, "")) for key in ("title", "sub_title", "event_ticker", "series_ticker"))
     if not _MENTION.search(blob):
         return False
     series = series_of(event).upper()
-    return bool(series in SEED_SERIES or series.startswith("KXUFC") or _UFC.search(blob))
+    # KXFIGHTMENTION also carries Netflix boxing and MVP cards. Do not
+    # let its name override contradictory competition or source metadata.
+    competition = str((event.get("product_metadata") or {}).get("competition", "")).upper()
+    if competition in {"MVP", "WBC", "BOXING", "PFL", "BELLATOR"} or re.search(r"\b(boxing|MVP|PFL|Bellator)\b", blob, re.I):
+        return False
+    if series.startswith("KXUFC") or _UFC.search(blob):
+        return True
+    return series in SEED_SERIES and (not event.get("settlement_sources") or has_ufc_source(event))
 
 
 def series_of(event: dict) -> str:
