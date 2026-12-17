@@ -19,6 +19,34 @@ the collector's paper entries, followed by the earlier backtest.
 
 This is research tooling. It reads market data and **cannot place trades**.
 
+## Updated forecasts
+
+[Explore the model](https://agarakani.github.io/ufc-mention-markets/#/model)
+or select a phrase in **Market replay** to compare the original forecast with
+the recorded YES ask and a new estimate. Each independent forecast blends
+the original prediction with earlier settlements for the exact contract
+wording. A separate consensus uses the market midpoint and discounts wide
+spreads. When the fight model is unavailable, a history-only estimate needs
+at least 12 settlements over two or more earlier dates.
+
+The December 2026 settlement snapshot covers **1,250 contracts across 86
+qualifying fights on 21 dates**. Only four cards have paired pre-fight tapes.
+On the same 338 contracts with valid quotes and predictions, the update
+improved log loss on three of those four cards. Lower scores are better.
+
+| Forecast | Log loss | Brier score |
+| --- | ---: | ---: |
+| Original model | 0.5100 | 0.1726 |
+| Updated independent model | 0.5007 | 0.1691 |
+| Kalshi midpoint | 0.5031 | **0.1681** |
+| Model + market | **0.5004** | 0.1686 |
+
+The replay uses rounded snapshots, excludes nonqualifying fights and
+requires two quotes. It has different coverage from the original log below.
+The replay is retrospective. These results do not establish a profitable
+trading strategy. See [formulas and per-card comparisons](docs/forecast.md)
+and [data provenance and exclusions](docs/settlement-history.md).
+
 ## The historical test
 
 The saved record covers June 20, July 11, July 18, and July 25, 2026:
@@ -92,9 +120,13 @@ Preview an existing dashboard payload locally:
 make preview
 ```
 
-Open `http://127.0.0.1:8766`. The data files are excluded from git, so a fresh
-clone needs the local datasets and generated `dashboard/data.js`; the public
-site includes the published payload.
+Open `http://127.0.0.1:8766`. To preview on a fresh clone without the private
+datasets, first download a public snapshot. This command preserves an
+existing payload.
+
+```bash
+test -f dashboard/data.js || curl -fsSL https://agarakani.github.io/ufc-mention-markets/data.js -o dashboard/data.js
+```
 
 To collect prices and paper trade upcoming cards:
 
@@ -114,12 +146,24 @@ on the same port. `./uninstall_autostart.command` removes the login service.
 
 The public site's cloud job is scheduled every 10 minutes. It discovers cards
 and mention listings and updates quotes, but **does not record paper trades**.
-New listings need the local model before they get a model price. When the Mac
-is asleep or offline, local recording stops. The page checks for updated data
-every 30 seconds. On the local server, the refresh button also asks the
+It also checks the UFC schedule separately, checks for new settlements
+daily, and recalculates research estimates. Scheduled runs can be delayed.
+The site works without the Mac for schedules, market data, phrase history,
+history-only forecasts and market consensus on supported listings. Fight-specific
+estimates need the local model or an [optional model export](docs/inference.md).
+The original paper strategy still uses the local fight model. When the Mac
+is asleep or offline, local paper recording stops. The page checks for
+updated data every 30 seconds while visible. On the local server, the refresh button also asks the
 collector for a new check; on the public site, it loads the latest published
 data. Check the update time and collector status before treating a quote as
 current.
+
+Publishing uses the existing `gh-pages` branch. The cloud job stages the
+interface from `main` and requests a Pages build after each change. The
+updated local publisher only sends newer validated snapshots and never
+force-pushes. A Mac running an older checkout can still replace the
+interface temporarily until the cloud job restores it. Pull the current
+version and restart that collector to retire the old publisher.
 
 Public Kalshi reads need no credentials. Optional read credentials belong in
 the gitignored `.env`. There is no order-placement code path.

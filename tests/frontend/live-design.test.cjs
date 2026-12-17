@@ -24,8 +24,8 @@ test("current markets come first and recorded cards are a separate disclosure", 
 test("primary navigation links to current markets, the record and the model", () => {
   const { document } = new JSDOM(html).window;
   const links = [...document.querySelectorAll(".primary-nav a")];
-  assert.deepEqual(links.map(link => link.getAttribute("href")), ["#/live", "#/record", "#/model"]);
-  assert.deepEqual(links.map(link => link.textContent.trim()), ["Current", "Record", "Model"]);
+  assert.deepEqual(links.map(link => link.getAttribute("href")), ["#/live", "#/night", "#/record", "#/model"]);
+  assert.deepEqual(links.map(link => link.textContent.trim()), ["Current", "Replays", "Record", "Model"]);
   assert.ok(html.indexOf('"src/live.js"') < html.indexOf('"app.js"'));
   assert.ok(html.includes('"src/live.js"'));
 });

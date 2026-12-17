@@ -122,9 +122,17 @@ MM.ledger = (function () {
     const cards = new Map();
     rows.forEach(row => { const key = row.card || 'Unlabeled card'; if (!cards.has(key)) cards.set(key, []); cards.get(key).push(row); });
     const amount = value => isNum(value) ? MM.fmt.money(value, { sign: true }) : 'Pending';
-    container.innerHTML = `<header class="section-head"><h1 class="section-title" id="paperRecordTitle">Paper log</h1><p class="section-sub">Saved entries from the collector. Entry prices and quantities stay fixed; results follow Kalshi. Simulated fills, with P/L before fees.</p></header>
+    const resolved = rows.filter(r => ["yes", "no"].includes(r.outcome) && isNum(r.paper_pnl));
+    const net = resolved.reduce((sum, r) => sum + r.paper_pnl, 0);
+    const won = resolved.filter(r => r.outcome === String(r.paper_side).toLowerCase()).length;
+    const summary = rows.length ? `<div class="paper-summary">
+      <div>Settled P&amp;L <b class="${net < 0 ? "down" : net > 0 ? "up" : ""}">${resolved.length ? amount(net) : "Pending"}</b></div>
+      <div>Entries <b>${rows.length}</b></div><div>Wins <b>${won} / ${resolved.length}</b></div>
+      <div>Pending <b>${rows.length - resolved.length}</b></div></div>` : "";
+    container.innerHTML = `<header class="section-head"><h1 class="section-title" id="paperRecordTitle">Paper log</h1><p class="section-sub">Saved entries from the collector. Entry prices and quantities stay fixed. Kalshi settles each market. All results use simulated fills before fees.</p></header>${summary}
       ${rows.length ? Array.from(cards, ([key, entries]) => {
-        const title = (data.tracking_cards || []).find(card => card.card === key)?.label || key.replace(/_/g, ' ');
+        const date = key.match(/^ufc_card_(\d{4}-\d{2}-\d{2})$/)?.[1];
+        const title = date ? "UFC · " + MM.fmt.dateShort(date, true) : (data.tracking_cards || []).find(card => card.card === key)?.label || key.replace(/_/g, ' ');
         const settled = entries.filter(row => ['yes', 'no'].includes(row.outcome) && isNum(row.paper_pnl));
         const pnl = settled.length ? settled.reduce((total, row) => total + row.paper_pnl, 0) : null;
         return `<details class="paper-card" data-paper-card="${esc(key)}" ${previous.get(key) ? 'open' : ''}><summary><span>${esc(title)}</span><span>${entries.length} entries · ${settled.length} settled · ${amount(pnl)}</span></summary><div class="live-market-wrap"><table class="live-markets"><caption class="visually-hidden">Paper entries for ${esc(title)}</caption><thead><tr><th scope="col">Fight / phrase</th><th scope="col">Side</th><th scope="col">Entry price</th><th scope="col">Contracts</th><th scope="col">Entered</th><th scope="col">Result</th><th scope="col">P/L</th></tr></thead><tbody>${entries.map(row => {

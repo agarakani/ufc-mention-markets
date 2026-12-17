@@ -8,6 +8,21 @@ MM.palette = (function () {
   function buildIndex(actions) {
     const out = [];
     const nights = MM.select.nights();
+    const data = MM.select.data();
+    for (const card of MM.live?.currentCards(data, Date.now()) || []) {
+      const date = card.event_date;
+      const text = [card.card_title, card.venue, card.location, date].join(" ");
+      out.push({ group: "Upcoming", title: card.card_title, sub: date, text, action: {type: "current", date} });
+      for (const f of card.fights) {
+        const fight = f.event_ticker;
+        const title = f.matchup || [f.fighter_1, f.fighter_2].join(" vs ");
+        if (!fight) continue;
+        out.push({group: "Current fights", title, sub: date, text: title + " " + text, action: {type:"current", date, fight}});
+        for (const m of (data.kalshi || []).filter(m => m.event_ticker === fight)) {
+          out.push({group:"Current phrases", title:m.phrase, sub:title, text:m.phrase + " " + title, action:{type:"current", date, fight, word:m.ticker}});
+        }
+      }
+    }
     nights.slice().reverse().forEach((n) => out.push({ group: "Nights", title: `${n.label} · ${n.title}`, sub: `${n.fights.length} fights, ${n.markets.length} words`, text: `${n.label} ${n.title} ${n.date}`, action: { type: "night", card: n.card } }));
     nights.slice().reverse().forEach((n) => n.fights.forEach((f) => out.push({ group: "Fights", title: `${f.fighter_1} vs ${f.fighter_2}`, sub: `${n.label} · ${f.markets.length} words, ${f.said} said`, text: `${f.fighter_1} ${f.fighter_2} ${n.label}`, action: { type: "fight", card: n.card, event: f.event_ticker } })));
     MM.select.allMarkets().forEach(({ night, fight, market }) => {
@@ -63,9 +78,11 @@ MM.palette = (function () {
     onPick(r.action);
   }
 
+  let commands;
   function open() {
     if (opened) return;
     opened = true;
+    items = buildIndex(commands);
     lastFocus = document.activeElement;
     el.hidden = false; backdrop.hidden = false;
     document.body.classList.add("has-palette");
@@ -104,7 +121,7 @@ MM.palette = (function () {
       </div>`;
     input = el.querySelector("#paletteInput");
     list = el.querySelector("#paletteList");
-    items = buildIndex(options && options.actions);
+    commands = options && options.actions;
     input.addEventListener("input", () => search(input.value));
     // Keys are handled on the dialog, not the input, so they work wherever
     // focus sits inside it. Escape stops here: the word pane behind must not
