@@ -2,11 +2,17 @@ name: Freshen public site
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    # Offset from the top of the hour. Scheduled starts can still be delayed.
+    - cron: "7,17,27,37,47,57 * * * *"
+  push:
+    branches: [main]
+  # A previously installed collector can still push an older copy of the UI.
+  page_build:
   workflow_dispatch:
 
 permissions:
   contents: write
+  pages: write
 
 concurrency:
   group: freshen-site
@@ -14,37 +20,51 @@ concurrency:
 
 jobs:
   freshen:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 9
     steps:
-      - name: Checkout main (scripts)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
 
-      - name: Checkout gh-pages (published site)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           ref: gh-pages
           path: site
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
-        run: pip install --quiet requests cryptography
-
-      - name: Reprice markets against live Kalshi books
-        run: python scripts/live/cloud_refresh.py --site-dir site
-
-      - name: Publish if anything changed
+      - name: Check prices, listings and schedule
         run: |
-          cd site
-          if git diff --quiet; then
-            echo "no changes to publish"
+          python -m pip install --quiet requests cryptography
+          python scripts/live/cloud_refresh.py --site-dir site
+
+      - name: Validate the ledger and sync the dashboard from main
+        run: python scripts/live/publish_site.py --stage-assets site
+
+      - name: Publish changed files without replacing a newer collector snapshot
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -- .nojekyll index.html data.js '*.css' '*.js'
+          if git diff --cached --quiet; then
+            echo "No changes to publish"
             exit 0
           fi
-          git config user.name "agarakani"
-          git config user.email "236674347+agarakani@users.noreply.github.com"
-          git add data.js
-          git commit -m "Cloud reprice: freshen prices and edges"
-          git push
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh public dashboard and market snapshot"
+          if ! git push origin HEAD:gh-pages; then
+            if [[ "$(git ls-remote origin refs/heads/gh-pages | cut -f1)" != "$(git rev-parse HEAD^)" ]]; then
+              echo "::warning::Pages advanced. Keeping the concurrent snapshot and retrying on the next run."
+              exit 0
+            fi
+            exit 1
+          fi
+          # GITHUB_TOKEN pushes do not trigger the branch-based Pages builder.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
