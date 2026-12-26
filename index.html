@@ -6,13 +6,14 @@
     <meta name="theme-color" content="#0c0e12">
     <meta name="description" content="UFC announcer-mention markets on Kalshi: saved phrase prices, model estimates, and paper-trade results.">
     <title>Mention Markets</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='3' y='11' width='4' height='10' rx='1' fill='%23f2f4f7'/%3E%3Crect x='10' y='5' width='4' height='16' rx='1' fill='%2322c97e'/%3E%3Crect x='17' y='8' width='4' height='13' rx='1' fill='%23f2f4f7'/%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2234%22%20height%3D%2234%22%20viewBox%3D%220%200%2036%2036%22%20aria-hidden%3D%22true%22%3E%3Cpath%20fill%3D%22%23ff4138%22%20d%3D%22M11%201h14l10%2010v14L25%2035H11L1%2025V11z%22/%3E%3Cpath%20stroke%3D%22white%22%20stroke-width%3D%223%22%20d%3D%22M8%2015v6m5-11v16m5-19v22m5-18v14m5-10v6%22/%3E%3C/svg%3E">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wdth,wght@0,75..100,400..700;1,75..100,400..700&family=Geist+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'">
-    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wdth,wght@0,75..100,400..700;1,75..100,400..700&family=Geist+Mono:wght@400;500&display=swap"></noscript>
-    <link rel="stylesheet" href="base.css?v=1798314988">
-    <link rel="stylesheet" href="styles.css?v=1798314988">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=Instrument+Sans:ital,wdth,wght@0,75..100,400..700;1,75..100,400..700&family=Geist+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=Instrument+Sans:ital,wdth,wght@0,75..100,400..700;1,75..100,400..700&family=Geist+Mono:wght@400;500&display=swap"></noscript>
+    <link rel="stylesheet" href="base.css?v=182883209453414">
+    <link rel="stylesheet" href="styles.css?v=182883209453414">
+    <link rel="stylesheet" href="desk.css?v=182883209453414">
     <script>
       (function () {
         try {
@@ -27,15 +28,12 @@
     <a class="skip-link" href="#live">Skip to current markets</a>
     <header class="topbar" id="topbar">
       <a class="brand" href="#/" aria-label="Mention Markets, home">
-        <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="11" width="4" height="10" rx="1" fill="currentColor"/>
-          <rect x="10" y="5" width="4" height="16" rx="1" class="brand-mark-up"/>
-          <rect x="17" y="8" width="4" height="13" rx="1" fill="currentColor"/>
-        </svg>
+        <svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><path fill="#ff4138" d="M11 1h14l10 10v14L25 35H11L1 25V11z"/><path stroke="white" stroke-width="3" d="M8 15v6m5-11v16m5-19v22m5-18v14m5-10v6"/></svg>
         <span class="brand-name">Mention Markets</span>
       </a>
       <nav class="primary-nav" aria-label="Main navigation">
         <a href="#/live">Current</a>
+        <a href="#/night">Replays</a>
         <a href="#/record">Record</a>
         <a href="#/model">Model</a>
       </nav>
@@ -51,6 +49,7 @@
 
     <main class="app" id="app">
       <section class="section section-live" id="live" aria-labelledby="liveTitle"></section>
+      <section id="desk" aria-labelledby="replayTitle" hidden></section>
       <details class="archive" id="archive">
         <summary class="archive-toggle">
           <h2>Past cards</h2>
@@ -83,7 +82,7 @@
         "data.js",
         "src/motion.js", "src/charts.js", "src/select.js",
         "src/board.js", "src/timeline.js", "src/book.js", "src/model.js",
-        "src/ledger.js", "src/pane.js", "src/palette.js", "src/live.js",
+        "src/ledger.js", "src/pane.js", "src/palette.js", "src/live.js", "src/desk.js",
         "app.js",
       ];
       for (const file of files) {
