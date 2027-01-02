@@ -9,11 +9,15 @@
   function showPage(id) {
     const history = MM.select.nights().length > 0;
     $("#live").hidden = id !== "live";
+    $("#desk").hidden = !history || id !== "live";
+    if (id === "live") $("#archive").open = false;
+    const titles = { live: "UFC mention prices", model: "The model", record: "Paper record", book: "Historical test", night: "Market replays" };
+    document.title = titles[id] + " · Mention Markets";
     $("#paperRecord").hidden = id !== "record";
     $("#archive").hidden = !history || !["live", "night"].includes(id);
     $("#book").hidden = !history || !["record", "book"].includes(id);
     $("#record").hidden = !history || !["record", "book"].includes(id);
-    $("#model").hidden = !history || id !== "model";
+    $("#model").hidden = id !== "model";
     document.querySelectorAll(".primary-nav a").forEach(link => {
       const selected = link.hash === `#/${id === "book" ? "record" : id}`;
       if (selected) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
@@ -142,7 +146,7 @@
   }
 
   function ensureSection(id) {
-    if (!MM.select.nights().length || !["book", "model", "record"].includes(id)) return;
+    if ((!MM.select.nights().length && id !== "model") || !["book", "model", "record"].includes(id)) return;
     const key = id === "record" ? "ledger" : id;
     if (mounted[key]) return;
     const container = $("#" + id);
@@ -180,8 +184,8 @@
     $("#footer").innerHTML = `
       <div class="footer-inner">
         <div class="footer-col">
-          <p class="footer-lead">A model of what gets said, tested against what it costs.</p>
-          <p class="footer-fine">Paper trading only. This site cannot place a real order. Current prices are buy quotes; saved recordings and historical tests are separate from new paper entries. A model edge is an estimate, not a guaranteed return.</p>
+          <p class="footer-lead">UFC Mention Markets · Built by Aryo Garakani</p>
+          <p class="footer-fine">Independent research using UFC broadcast transcripts and Kalshi markets. All entries are simulated. Results exclude fees.</p>
         </div>
         <div class="footer-col footer-meta">
           ${cov.recording_since ? `<p>Recording since ${esc(MM.fmt.dateShort(cov.recording_since))}</p>` : ""}
@@ -220,21 +224,27 @@
     if (r.type === "section") {
       if (!state.card) showNight(null, { animate: false });
       showPage(r.id);
-      if (r.id === "night") openArchive();
+      if (r.id === "night") { openArchive(); if (!MM.select.nights().length) $("#archive").hidden = false; }
       if (r.id === "live") document.title = "Mention Markets · UFC mention prices";
       ensureThroughSection(r.id);
-      const target = $(r.id === "record" ? "#paperRecord" : "#" + r.id);
+      const target = $(r.id === "record" ? "#paperRecord" : r.id === "night" ? "#archive" : "#" + r.id);
       if (target) target.scrollIntoView({ behavior: initial ? "instant" : MM.motion.reduced() ? "auto" : "smooth", block: "start" });
       return;
     }
     if (!state.card) showNight(null, { animate: false });
-    if (r.type === "home") { showPage("live"); document.title = "Mention Markets · UFC mention prices"; }
+    if (r.type === "home") { showPage("live"); if (!initial) $("#live").scrollIntoView({block: "start"}); document.title = "Mention Markets · UFC mention prices"; }
   }
 
   function onPaletteAction(a) {
     if (!a) return;
-    if (["night", "fight", "section"].includes(a.type) && MM.pane.isOpen()) MM.pane.close();
-    if (a.type === "word") openWord(a.ticker, { scroll: true, focus: true });
+    if (["night", "fight", "section", "current"].includes(a.type) && MM.pane.isOpen()) MM.pane.close();
+    if (a.type === "current") {
+      showPage("live");
+      writeRoute("#/live");
+      mounted.live.choose(a.date, a.fight, a.word);
+      if (!a.fight) visitElement($("#live"));
+    }
+    else if (a.type === "word") openWord(a.ticker, { scroll: true, focus: true });
     else if (a.type === "night") { openArchive(); writeRoute(`#/n/${a.card}`); showNight(a.card); visitElement($("#night")); }
     else if (a.type === "fight") { openArchive(); if (a.card !== state.card) { writeRoute(`#/n/${a.card}`); showNight(a.card, { animate: false }); } visitElement(document.querySelector(`.fight[data-event="${a.event}"]`)); }
     else if (a.type === "section") { showPage(a.id); if (a.id === "night") openArchive(); writeRoute(`#/${a.id}`); ensureThroughSection(a.id); visitElement($(a.id === "record" ? "#paperRecord" : "#" + a.id)); }
@@ -255,7 +265,30 @@
   function init() {
     paintTheme();
     $("#themeBtn").addEventListener("click", toggleTheme);
-    const received = () => { MM.select.invalidate(); MM.ledger.renderPaper($("#paperRecord"), MM.select.data()); paintArchiveStats(); paintFooter(); };
+    let snapshot = MM.select.data();
+    function received(next) {
+      const changed = keys => keys.some(k => JSON.stringify(snapshot[k]) !== JSON.stringify(next[k]));
+      const historyChanged = changed(["tapes", "trades", "performance"]);
+      const modelChanged = changed(["model_health", "forecast_report", "settlement_history"]);
+      const paperChanged = changed(["tracking_positions", "tracking_cards"]);
+      const changedPredictions = changed(["forecast_report"]);
+      snapshot = next;
+      MM.select.invalidate();
+      if (paperChanged) MM.ledger.renderPaper($("#paperRecord"), next);
+      if (historyChanged || changedPredictions) MM.desk?.mount($("#desk"));
+      if (historyChanged) {
+        paintArchiveStats();
+        if (!MM.pane.isOpen()) showNight(state.card, { animate: false, frame: null });
+      }
+      for (const id of [...(historyChanged ? ["record", "book"] : []), ...(modelChanged ? ["model"] : [])]) {
+        const key = id === "record" ? "ledger" : id;
+        mounted[key]?.destroy?.();
+        mounted[key] = null;
+        ensureSection(id);
+      }
+      paintFooter();
+    }
+    MM.desk?.mount($("#desk"));
     mounted.live = MM.live.mount($("#live"), { onData: received });
     MM.ledger.renderPaper($("#paperRecord"), MM.select.data());
     const nights = MM.select.nights();
